@@ -59,6 +59,84 @@ class MonitorTests(unittest.TestCase):
         pm.start_run(self.db, "order's", 'id; DROP TABLE attempts;', 1, 60)
         self.assertEqual(pm.report(self.db)['totals']['runs'], 1)
 
+    def test_summary_pipeline_filter_totals_and_historical_semantics(self):
+        pm.start_run(self.db, 'orders', 'r1', 1, 120, '2026-12-01T00:00:00Z')
+        pm.finish_run(self.db, 'orders', 'r1', 1, 'FAILED', at='2026-12-01T00:00:10Z')
+        pm.start_run(self.db, 'orders', 'r1', 2, 120, '2026-12-01T00:00:20Z')
+        pm.finish_run(self.db, 'orders', 'r1', 2, 'SUCCEEDED', at='2026-12-01T00:00:50Z')
+        pm.start_run(self.db, 'billing', 'b1', 1, 30, '2026-12-01T00:00:00Z')
+        pm.finish_run(self.db, 'billing', 'b1', 1, 'FAILED', at='2026-12-01T00:00:45Z')
+
+        full = pm.report(self.db, '2026-12-01T00:01:00Z')
+        self.assertEqual(full['totals'], {'running': 0, 'succeeded': 1, 'failed': 1, 'runs': 2, 'retries': 1, 'sla_breaches': 1})
+
+        orders = pm.report(self.db, '2026-12-01T00:01:00Z', pipeline='orders')
+        self.assertEqual([r['pipeline'] for r in orders['runs']], ['orders'])
+        self.assertEqual(orders['totals'], {'running': 0, 'succeeded': 1, 'failed': 0, 'runs': 1, 'retries': 1, 'sla_breaches': 0})
+
+        billing = pm.report(self.db, '2026-12-01T00:01:00Z', pipeline='billing')
+        self.assertEqual([r['pipeline'] for r in billing['runs']], ['billing'])
+        self.assertEqual(billing['totals'], {'running': 0, 'succeeded': 0, 'failed': 1, 'runs': 1, 'retries': 0, 'sla_breaches': 1})
+
+        historical = pm.report(self.db, '2026-12-01T00:00:30Z', pipeline='orders')
+        self.assertEqual(historical['totals'], {'running': 1, 'succeeded': 0, 'failed': 0, 'runs': 1, 'retries': 1, 'sla_breaches': 0})
+        self.assertEqual(historical['runs'][0]['status'], 'RUNNING')
+
+        # Exact-name matching: prefix does not match.
+        self.assertEqual(pm.report(self.db, '2026-12-01T00:01:00Z', pipeline='order')['runs'], [])
+
+    def test_summary_pipeline_filter_missing_empty_and_alert_behavior(self):
+        # Empty ledger with filter produces zero totals and exits 0 even with --fail-on-alert.
+        empty_cli = run(
+            [sys.executable, 'pipeline_monitor.py', '--db', self.db, 'summary', '--pipeline', 'orders', '--at', '2026-12-01T00:01:00Z', '--fail-on-alert'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(empty_cli.returncode, 0)
+        self.assertEqual(empty_cli.stdout.strip().splitlines(), ['running=0 | succeeded=0 | failed=0 | runs=0 | retries=0 | sla_breaches=0'])
+
+        # Healthy orders pipeline + failing/breached billing pipeline.
+        pm.start_run(self.db, 'orders', 'r1', 1, 60, '2026-12-01T00:00:00Z')
+        pm.finish_run(self.db, 'orders', 'r1', 1, 'SUCCEEDED', at='2026-12-01T00:00:30Z')
+        pm.start_run(self.db, 'billing', 'b1', 1, 30, '2026-12-01T00:00:00Z')
+        pm.finish_run(self.db, 'billing', 'b1', 1, 'FAILED', at='2026-12-01T00:00:45Z')
+
+        # Unselected alerting pipeline does not fail alert check on healthy selected pipeline.
+        healthy = run(
+            [sys.executable, 'pipeline_monitor.py', '--db', self.db, 'summary', '--pipeline', 'orders', '--at', '2026-12-01T00:01:00Z', '--json', '--fail-on-alert'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(healthy.returncode, 0)
+        healthy_data = json.loads(healthy.stdout)
+        self.assertEqual(healthy_data['totals'], {'running': 0, 'succeeded': 1, 'failed': 0, 'runs': 1, 'retries': 0, 'sla_breaches': 0})
+        self.assertEqual([r['pipeline'] for r in healthy_data['runs']], ['orders'])
+
+        # Selected alerting pipeline triggers exit code 2.
+        alerting = run(
+            [sys.executable, 'pipeline_monitor.py', '--db', self.db, 'summary', '--pipeline', 'billing', '--at', '2026-12-01T00:01:00Z', '--json', '--fail-on-alert'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(alerting.returncode, 2)
+        alerting_data = json.loads(alerting.stdout)
+        self.assertEqual(alerting_data['totals']['failed'], 1)
+        self.assertEqual(alerting_data['totals']['sla_breaches'], 1)
+
+        # Missing pipeline name returns empty runs, zero totals, and exits 0.
+        missing = run(
+            [sys.executable, 'pipeline_monitor.py', '--db', self.db, 'summary', '--pipeline', 'missing', '--at', '2026-12-01T00:01:00Z', '--json', '--fail-on-alert'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(missing.returncode, 0)
+        missing_data = json.loads(missing.stdout)
+        self.assertEqual(missing_data['runs'], [])
+        self.assertEqual(missing_data['totals'], {'running': 0, 'succeeded': 0, 'failed': 0, 'runs': 0, 'retries': 0, 'sla_breaches': 0})
+
+        # Unfiltered summary retains default alert behavior.
+        default_cli = run(
+            [sys.executable, 'pipeline_monitor.py', '--db', self.db, 'summary', '--at', '2026-12-01T00:01:00Z', '--fail-on-alert'],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(default_cli.returncode, 2)
+
 
 if __name__ == '__main__':
     unittest.main()
