@@ -74,6 +74,55 @@ python pipeline_monitor.py --db trial.sqlite3 summary --pipeline orders --at 202
 
 The JSON includes `as_of`, run totals, and individual run details: pipeline ID, attempt count, status, elapsed time, SLA limit and breach flag. For the sample case the exit code is 2, indicating an alert with `--fail-on-alert`. Code 0 means no alert/error; code 1 means input/database error. Parser errors also use code 2 and can be distinguished by stderr. The CLI reports the alert; it does not send notifications or perform automatic retries.
 
+### Check exit codes in a shell
+
+Run this whole block from the repository root in a POSIX shell. It creates a fresh temporary ledger with three fictional runs, then checks local status with explicit UTC timestamps.
+
+```sh
+(
+    set -e
+    tmp=$(mktemp -d) || exit 1
+    trap 'rm -rf "$tmp"' 0
+    db="$tmp/ledger.sqlite3"
+
+    seed() {
+        python pipeline_monitor.py --db "$db" start --pipeline "$1" --run-id demo --sla-seconds 60 --at 2026-12-01T00:00:00Z
+        python pipeline_monitor.py --db "$db" finish --pipeline "$1" --run-id demo --status "$2" --at "$3"
+    }
+    seed healthy SUCCEEDED 2026-12-01T00:00:30Z
+    seed failure FAILED 2026-12-01T00:00:20Z
+    seed slow SUCCEEDED 2026-12-01T00:01:10Z
+
+    check() {
+        if python pipeline_monitor.py --db "$db" "$@" >"$tmp/report.json" 2>"$tmp/error.log"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        case "$rc" in
+            0) echo '0: no alert' ;;
+            1) echo '1: input or database error'; cat "$tmp/error.log" >&2 ;;
+            2) if [ -s "$tmp/report.json" ] && [ ! -s "$tmp/error.log" ]; then
+                   echo '2: failure or SLA alert'
+               else
+                   echo '2: usage or other error'; cat "$tmp/error.log" >&2
+               fi ;;
+            *) echo "Unexpected exit code: $rc" ;;
+        esac
+    }
+
+    check summary --pipeline healthy --at 2026-12-01T00:02:00Z --json --fail-on-alert
+    check summary --pipeline failure --at 2026-12-01T00:02:00Z --json --fail-on-alert
+    check summary --pipeline slow --at 2026-12-01T00:02:00Z --json --fail-on-alert
+    check summary --at 2026-12-01T00:02:00 --json --fail-on-alert
+    check summary --not-an-option --json --fail-on-alert
+)
+```
+
+After the setup messages, the checks print `0: no alert`, two `2: failure or SLA alert` lines, `1: input or database error`, and `2: usage or other error`, in that order. Error diagnostics remain on stderr. The example deliberately handles each result and continues; it does not send notifications or retry jobs. The stream check is specific to this CLI and does not validate the JSON report or return an aggregate exit status.
+
+Exit 0 means no alert was found in the selected report, not that the expected pipeline ran. An unmatched pipeline filter or a wrong, writable database path (which can create an empty ledger) can also give exit 0. In your own integration, confirm the ledger path and expected run count before interpreting the report.
+
 ## 5. Explore and test the implementation
 
 Open [pipeline_monitor.py](pipeline_monitor.py) to trace the start/finish state checks, SQLite writes, latest-state aggregation, historical time filtering and CLI output. Review [tests/test_monitor.py](tests/test_monitor.py) for failure/retry, SLA, validation, historical snapshots, and the exact pipeline-filter regression tests.
