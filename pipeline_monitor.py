@@ -74,11 +74,14 @@ def finish_run(db, pipeline, run_id, attempt, status, detail='', at=None):
         conn.execute('UPDATE attempts SET finished_at=?, status=?, detail=? WHERE pipeline=? AND run_id=? AND attempt=?', (at, status, detail, pipeline, run_id, attempt))
 
 
-def report(db, at=None):
+def report(db, at=None, pipeline=None):
     """SLA is end-to-end elapsed wall time, including all retries."""
     at = timestamp(at)
     with closing(connect(db)) as conn:
-        rows = conn.execute('SELECT * FROM attempts ORDER BY pipeline, run_id, attempt').fetchall()
+        if pipeline is None:
+            rows = conn.execute('SELECT * FROM attempts ORDER BY pipeline, run_id, attempt').fetchall()
+        else:
+            rows = conn.execute('SELECT * FROM attempts WHERE pipeline=? ORDER BY pipeline, run_id, attempt', (pipeline,)).fetchall()
     grouped = {}
     for row in rows:
         # Historical snapshots include only events that occurred by the given time.
@@ -114,6 +117,7 @@ def parser():
             sub.add_argument('--status', choices=['SUCCEEDED', 'FAILED'], required=True)
             sub.add_argument('--detail', default='', help='optional non-secret diagnostic text')
     summary = subs.add_parser('summary')
+    summary.add_argument('--pipeline', help='filter summary to an exact pipeline name')
     summary.add_argument('--at')
     summary.add_argument('--json', action='store_true')
     summary.add_argument('--fail-on-alert', action='store_true', help='exit 2 for failed runs or breached SLAs')
@@ -130,7 +134,7 @@ def main(argv=None):
             finish_run(args.db, args.pipeline, args.run_id, args.attempt, args.status, args.detail, args.at)
             print(f'Attempt finished: {args.status}')
         else:
-            result = report(args.db, args.at)
+            result = report(args.db, args.at, args.pipeline)
             if args.json:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
             else:
