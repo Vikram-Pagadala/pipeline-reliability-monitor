@@ -1,7 +1,9 @@
 """A small, offline-first pipeline run ledger and reliability monitor."""
 import argparse
 from contextlib import closing
+import csv
 from datetime import datetime, timezone
+import io
 import json
 import sqlite3
 import sys
@@ -119,7 +121,9 @@ def parser():
     summary = subs.add_parser('summary')
     summary.add_argument('--pipeline', help='filter summary to an exact pipeline name')
     summary.add_argument('--at')
-    summary.add_argument('--json', action='store_true')
+    output = summary.add_mutually_exclusive_group()
+    output.add_argument('--json', action='store_true')
+    output.add_argument('--csv', action='store_true', help='write one CSV row per logical run')
     summary.add_argument('--fail-on-alert', action='store_true', help='exit 2 for failed runs or breached SLAs')
     return p
 
@@ -137,6 +141,15 @@ def main(argv=None):
             result = report(args.db, args.at, args.pipeline)
             if args.json:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
+            elif args.csv:
+                # Let the CSV writer handle newlines, including newlines inside IDs.
+                if sys.platform == 'win32' and isinstance(sys.stdout, io.TextIOWrapper):
+                    sys.stdout.reconfigure(newline='')
+                writer = csv.DictWriter(sys.stdout, fieldnames=(
+                    'pipeline', 'run_id', 'attempts', 'status', 'elapsed_seconds', 'sla_seconds', 'sla_breached',
+                ), extrasaction='ignore')
+                writer.writeheader()
+                writer.writerows(result['runs'])
             else:
                 print(' | '.join(f'{key}={value}' for key, value in result['totals'].items()))
                 for run in result['runs']:
