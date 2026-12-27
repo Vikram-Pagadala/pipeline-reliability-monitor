@@ -64,3 +64,13 @@ Useful contributions include richer aggregations, read-only exports, and documen
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+### Stale running attempts
+
+Use `summary --stale-after 900` to flag attempts still running at least 900
+seconds after their start at the selected `--at` time. A retry starts a new
+age clock. The SLA still includes earlier attempts. The threshold must be
+positive and adds a per-run `stale` flag and a `totals.stale` count without
+updating any attempts. Combine with `--fail-on-alert` to exit 2 on stale
+attempts as well as failures and SLA breaches. Omit the threshold to keep
+the original report and alert behavior.

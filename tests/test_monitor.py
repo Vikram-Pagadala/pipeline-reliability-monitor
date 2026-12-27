@@ -20,6 +20,33 @@ class MonitorTests(unittest.TestCase):
     def finish(self, attempt=1, status='FAILED', at='2026-12-01T00:00:20Z'):
         pm.finish_run(self.db, 'orders', 'daily', attempt, status, at=at)
 
+    def test_stale_attempt_age_at_historical_boundary(self):
+        self.start()
+        self.finish()
+        self.start(2, '2026-12-01T00:00:30Z')
+        self.finish(2, 'SUCCEEDED', '2026-12-01T00:00:50Z')
+        for second, stale in [(10, True), (20, False), (39, False), (40, True),
+                              (41, True), (50, False)]:
+            with self.subTest(second=second):
+                at = f'2026-12-01T00:00:{second:02d}Z'
+                result = pm.report(self.db, at, stale_after=10)
+                self.assertIs(result['runs'][0]['stale'], stale)
+                self.assertEqual(result['totals']['stale'], int(stale))
+                self.assertEqual(result['totals']['sla_breaches'], 0)
+        for threshold in (0, -1):
+            with self.assertRaises(ValueError):
+                pm.report(self.db, stale_after=threshold)
+
+    def test_stale_alert_is_opt_in(self):
+        self.start()
+        args = [sys.executable, pm.__file__, '--db', self.db, 'summary',
+                '--at', '2026-12-01T00:00:15Z']
+        for options, code in [(['--fail-on-alert'], 0), (['--stale-after', '10'], 0),
+                              (['--stale-after', '10', '--fail-on-alert'], 2)]:
+            result = run(args + options, capture_output=True, text=True)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertEqual('[STALE]' in result.stdout, '--stale-after' in options)
+
     def test_failure_retry_end_to_end_sla(self):
         self.start()
         self.finish()
