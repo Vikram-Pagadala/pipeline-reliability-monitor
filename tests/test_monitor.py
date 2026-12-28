@@ -1,3 +1,4 @@
+import csv
 import json
 import tempfile
 import unittest
@@ -19,6 +20,44 @@ class MonitorTests(unittest.TestCase):
 
     def finish(self, attempt=1, status='FAILED', at='2026-12-01T00:00:20Z'):
         pm.finish_run(self.db, 'orders', 'daily', attempt, status, at=at)
+
+    def test_stale_attempt_age_at_historical_boundary(self):
+        self.start()
+        self.finish()
+        self.start(2, '2026-12-01T00:00:30Z')
+        self.finish(2, 'SUCCEEDED', '2026-12-01T00:00:50Z')
+        for second, stale in [(10, True), (20, False), (39, False), (40, True),
+                              (41, True), (50, False)]:
+            with self.subTest(second=second):
+                at = f'2026-12-01T00:00:{second:02d}Z'
+                result = pm.report(self.db, at, stale_after=10)
+                self.assertIs(result['runs'][0]['stale'], stale)
+                self.assertEqual(result['totals']['stale'], int(stale))
+                self.assertEqual(result['totals']['sla_breaches'], 0)
+        for threshold in (0, -1):
+            with self.assertRaises(ValueError):
+                pm.report(self.db, stale_after=threshold)
+
+    def test_stale_alert_is_opt_in(self):
+        self.start()
+        args = [sys.executable, pm.__file__, '--db', self.db, 'summary',
+                '--at', '2026-12-01T00:00:15Z']
+        for output in ([], ['--json'], ['--csv']):
+            for threshold in ([], ['--stale-after', '10']):
+                for alert in ([], ['--fail-on-alert']):
+                    with self.subTest(output=output, threshold=threshold, alert=alert):
+                        result = run(args + output + threshold + alert, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 2 if threshold and alert else 0, result.stderr)
+                        if output == ['--csv']:
+                            row, = csv.DictReader(result.stdout.splitlines())
+                            self.assertEqual(len(row), 8 if threshold else 7)
+                            self.assertEqual(row.get('stale'), 'True' if threshold else None)
+                        elif output == ['--json']:
+                            data = json.loads(result.stdout)
+                            self.assertIs(data['runs'][0].get('stale'), True if threshold else None)
+                            self.assertEqual(data['totals'].get('stale'), 1 if threshold else None)
+                        else:
+                            self.assertEqual('[STALE]' in result.stdout, bool(threshold))
 
     def test_failure_retry_end_to_end_sla(self):
         self.start()

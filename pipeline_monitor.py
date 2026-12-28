@@ -76,8 +76,10 @@ def finish_run(db, pipeline, run_id, attempt, status, detail='', at=None):
         conn.execute('UPDATE attempts SET finished_at=?, status=?, detail=? WHERE pipeline=? AND run_id=? AND attempt=?', (at, status, detail, pipeline, run_id, attempt))
 
 
-def report(db, at=None, pipeline=None):
+def report(db, at=None, pipeline=None, stale_after=None):
     """SLA is end-to-end elapsed wall time, including all retries."""
+    if stale_after is not None and stale_after <= 0:
+        raise ValueError('stale threshold must be positive')
     at = timestamp(at)
     with closing(connect(db)) as conn:
         if pipeline is None:
@@ -98,8 +100,12 @@ def report(db, at=None, pipeline=None):
         elapsed = seconds(attempts[0]['started_at'], latest['finished_at'] if finished else at)
         sla = latest['sla_seconds']
         entries.append({'pipeline': pipeline, 'run_id': run_id, 'attempts': len(attempts), 'status': status, 'elapsed_seconds': round(elapsed, 3), 'sla_seconds': sla, 'sla_breached': elapsed > sla})
+        if stale_after is not None:
+            entries[-1]['stale'] = not finished and seconds(latest['started_at'], at) >= stale_after
     totals = {status.lower(): sum(e['status'] == status for e in entries) for status in ('RUNNING', 'SUCCEEDED', 'FAILED')}
     totals.update(runs=len(entries), retries=sum(e['attempts'] - 1 for e in entries), sla_breaches=sum(e['sla_breached'] for e in entries))
+    if stale_after is not None:
+        totals['stale'] = sum(entry['stale'] for entry in entries)
     return {'as_of': at, 'totals': totals, 'runs': entries}
 
 
@@ -121,10 +127,12 @@ def parser():
     summary = subs.add_parser('summary')
     summary.add_argument('--pipeline', help='filter summary to an exact pipeline name')
     summary.add_argument('--at')
+    summary.add_argument('--stale-after', type=int, metavar='SECONDS',
+                         help='flag running attempts at least this many seconds old')
     output = summary.add_mutually_exclusive_group()
     output.add_argument('--json', action='store_true')
     output.add_argument('--csv', action='store_true', help='write one CSV row per logical run')
-    summary.add_argument('--fail-on-alert', action='store_true', help='exit 2 for failed runs or breached SLAs')
+    summary.add_argument('--fail-on-alert', action='store_true', help='exit 2 for failed runs, breached SLAs or flagged stale attempts')
     return p
 
 
@@ -138,24 +146,29 @@ def main(argv=None):
             finish_run(args.db, args.pipeline, args.run_id, args.attempt, args.status, args.detail, args.at)
             print(f'Attempt finished: {args.status}')
         else:
-            result = report(args.db, args.at, args.pipeline)
+            result = report(args.db, args.at, args.pipeline, args.stale_after)
             if args.json:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
             elif args.csv:
                 # Let the CSV writer handle newlines, including newlines inside IDs.
                 if sys.platform == 'win32' and isinstance(sys.stdout, io.TextIOWrapper):
                     sys.stdout.reconfigure(newline='')
-                writer = csv.DictWriter(sys.stdout, fieldnames=(
+                fields = (
                     'pipeline', 'run_id', 'attempts', 'status', 'elapsed_seconds', 'sla_seconds', 'sla_breached',
-                ), extrasaction='ignore')
+                )
+                if args.stale_after is not None:
+                    fields += ('stale',)
+                writer = csv.DictWriter(sys.stdout, fieldnames=fields, extrasaction='ignore')
                 writer.writeheader()
                 writer.writerows(result['runs'])
             else:
                 print(' | '.join(f'{key}={value}' for key, value in result['totals'].items()))
                 for run in result['runs']:
                     # repr keeps control characters from being rendered in a terminal.
-                    print(f"{run['pipeline']!r}/{run['run_id']!r}: {run['status']} ({run['attempts']} attempts; {run['elapsed_seconds']}s/{run['sla_seconds']}s SLA)" + (' [SLA BREACH]' if run['sla_breached'] else ''))
-            if args.fail_on_alert and (result['totals']['failed'] or result['totals']['sla_breaches']):
+                    print(f"{run['pipeline']!r}/{run['run_id']!r}: {run['status']} ({run['attempts']} attempts; {run['elapsed_seconds']}s/{run['sla_seconds']}s SLA)" + (' [SLA BREACH]' if run['sla_breached'] else '')
+                          + (' [STALE]' if run.get('stale') else ''))
+            if args.fail_on_alert and (result['totals']['failed'] or result['totals']['sla_breaches']
+                                       or result['totals'].get('stale')):
                 return 2
         return 0
     except (ValueError, sqlite3.Error, OSError, OverflowError) as exc:

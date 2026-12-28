@@ -54,6 +54,7 @@ python pipeline_monitor.py --db demo.sqlite3 summary --csv --pipeline orders --a
 ```
 
 The columns are `pipeline,run_id,attempts,status,elapsed_seconds,sla_seconds,sla_breached`.
+With `--stale-after`, the CSV appends an eighth column, `stale` (`True` or `False`).
 There is one row per logical run (including its retries), or just the header if none match.
 Attempt details are not exported. IDs are preserved as text; when using a spreadsheet,
 import the identifier columns as text rather than formulas. The filters and alert exit codes
@@ -76,3 +77,13 @@ Useful contributions include richer aggregations, read-only exports, and documen
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+### Stale running attempts
+
+Use `summary --stale-after 900` to flag attempts still running at least 900
+seconds after their start at the selected `--at` time. A retry starts a new
+age clock. The SLA still includes earlier attempts. The threshold must be
+positive and adds a per-run `stale` flag and a `totals.stale` count without
+updating any attempts. Combine with `--fail-on-alert` to exit 2 on stale
+attempts as well as failures and SLA breaches. Omit the threshold to keep
+the original report and alert behavior.
