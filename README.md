@@ -47,6 +47,19 @@ python pipeline_monitor.py --db demo.sqlite3 summary --at 2026-12-01T00:02:00Z -
 
 Exit codes: `0` success, `1` input/database error, `2` alert when `--fail-on-alert` sees a failed latest attempt or SLA breach. Argument parser errors also use `2`; distinguish them by stderr. Historical summaries disregard future starts and finishes.
 
+For a CSV export, use `summary --csv` instead of `--json`:
+
+```sh
+python pipeline_monitor.py --db demo.sqlite3 summary --csv --pipeline orders --at 2026-12-01T00:02:00Z > runs.csv
+```
+
+The columns are `pipeline,run_id,attempts,status,elapsed_seconds,sla_seconds,sla_breached`.
+With `--stale-after`, the CSV appends an eighth column, `stale` (`True` or `False`).
+There is one row per logical run (including its retries), or just the header if none match.
+Attempt details are not exported. IDs are preserved as text; when using a spreadsheet,
+import the identifier columns as text rather than formulas. The filters and alert exit codes
+are the same as for the other reports.
+
 ## Development
 
 ```sh

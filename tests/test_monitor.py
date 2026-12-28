@@ -1,3 +1,4 @@
+import csv
 import json
 import tempfile
 import unittest
@@ -41,11 +42,22 @@ class MonitorTests(unittest.TestCase):
         self.start()
         args = [sys.executable, pm.__file__, '--db', self.db, 'summary',
                 '--at', '2026-12-01T00:00:15Z']
-        for options, code in [(['--fail-on-alert'], 0), (['--stale-after', '10'], 0),
-                              (['--stale-after', '10', '--fail-on-alert'], 2)]:
-            result = run(args + options, capture_output=True, text=True)
-            self.assertEqual(result.returncode, code, result.stderr)
-            self.assertEqual('[STALE]' in result.stdout, '--stale-after' in options)
+        for output in ([], ['--json'], ['--csv']):
+            for threshold in ([], ['--stale-after', '10']):
+                for alert in ([], ['--fail-on-alert']):
+                    with self.subTest(output=output, threshold=threshold, alert=alert):
+                        result = run(args + output + threshold + alert, capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 2 if threshold and alert else 0, result.stderr)
+                        if output == ['--csv']:
+                            row, = csv.DictReader(result.stdout.splitlines())
+                            self.assertEqual(len(row), 8 if threshold else 7)
+                            self.assertEqual(row.get('stale'), 'True' if threshold else None)
+                        elif output == ['--json']:
+                            data = json.loads(result.stdout)
+                            self.assertIs(data['runs'][0].get('stale'), True if threshold else None)
+                            self.assertEqual(data['totals'].get('stale'), 1 if threshold else None)
+                        else:
+                            self.assertEqual('[STALE]' in result.stdout, bool(threshold))
 
     def test_failure_retry_end_to_end_sla(self):
         self.start()
