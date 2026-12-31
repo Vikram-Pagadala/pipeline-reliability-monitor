@@ -76,7 +76,31 @@ def finish_run(db, pipeline, run_id, attempt, status, detail='', at=None):
         conn.execute('UPDATE attempts SET finished_at=?, status=?, detail=? WHERE pipeline=? AND run_id=? AND attempt=?', (at, status, detail, pipeline, run_id, attempt))
 
 
-def report(db, at=None, pipeline=None, stale_after=None):
+def _totals(entries, include_stale=False):
+    totals = {status.lower(): sum(e['status'] == status for e in entries) for status in ('RUNNING', 'SUCCEEDED', 'FAILED')}
+    totals.update(runs=len(entries), retries=sum(e['attempts'] - 1 for e in entries),
+                  sla_breaches=sum(e['sla_breached'] for e in entries))
+    if include_stale:
+        totals['stale'] = sum(e['stale'] for e in entries)
+    return totals
+
+
+def _by_pipeline(entries, include_stale=False):
+    """Summarize the same point-in-time logical runs, not individual attempts."""
+    grouped = {}
+    for entry in entries:
+        grouped.setdefault(entry['pipeline'], []).append(entry)
+    result = {}
+    for name, runs in sorted(grouped.items()):
+        counts = _totals(runs, include_stale)
+        terminal = counts['succeeded'] + counts['failed']
+        counts.update(success_rate=counts['succeeded'] / terminal if terminal else None,
+                      failure_rate=counts['failed'] / terminal if terminal else None)
+        result[name] = counts
+    return result
+
+
+def report(db, at=None, pipeline=None, stale_after=None, by_pipeline=False):
     """SLA is end-to-end elapsed wall time, including all retries."""
     if stale_after is not None and stale_after <= 0:
         raise ValueError('stale threshold must be positive')
@@ -102,11 +126,10 @@ def report(db, at=None, pipeline=None, stale_after=None):
         entries.append({'pipeline': pipeline, 'run_id': run_id, 'attempts': len(attempts), 'status': status, 'elapsed_seconds': round(elapsed, 3), 'sla_seconds': sla, 'sla_breached': elapsed > sla})
         if stale_after is not None:
             entries[-1]['stale'] = not finished and seconds(latest['started_at'], at) >= stale_after
-    totals = {status.lower(): sum(e['status'] == status for e in entries) for status in ('RUNNING', 'SUCCEEDED', 'FAILED')}
-    totals.update(runs=len(entries), retries=sum(e['attempts'] - 1 for e in entries), sla_breaches=sum(e['sla_breached'] for e in entries))
-    if stale_after is not None:
-        totals['stale'] = sum(entry['stale'] for entry in entries)
-    return {'as_of': at, 'totals': totals, 'runs': entries}
+    result = {'as_of': at, 'totals': _totals(entries, stale_after is not None), 'runs': entries}
+    if by_pipeline:
+        result['by_pipeline'] = _by_pipeline(entries, stale_after is not None)
+    return result
 
 
 def parser():
@@ -127,6 +150,8 @@ def parser():
     summary = subs.add_parser('summary')
     summary.add_argument('--pipeline', help='filter summary to an exact pipeline name')
     summary.add_argument('--at')
+    summary.add_argument('--by-pipeline', action='store_true',
+                         help='include per-pipeline counts and terminal rates (text/JSON only)')
     summary.add_argument('--stale-after', type=int, metavar='SECONDS',
                          help='flag running attempts at least this many seconds old')
     output = summary.add_mutually_exclusive_group()
@@ -137,7 +162,10 @@ def parser():
 
 
 def main(argv=None):
-    args = parser().parse_args(argv)
+    p = parser()
+    args = p.parse_args(argv)
+    if args.command == 'summary' and args.by_pipeline and args.csv:
+        p.error('--by-pipeline is not supported with --csv; use text or --json')
     try:
         if args.command == 'start':
             start_run(args.db, args.pipeline, args.run_id, args.attempt, args.sla_seconds, args.at)
@@ -146,7 +174,7 @@ def main(argv=None):
             finish_run(args.db, args.pipeline, args.run_id, args.attempt, args.status, args.detail, args.at)
             print(f'Attempt finished: {args.status}')
         else:
-            result = report(args.db, args.at, args.pipeline, args.stale_after)
+            result = report(args.db, args.at, args.pipeline, args.stale_after, by_pipeline=args.by_pipeline)
             if args.json:
                 print(json.dumps(result, indent=2, ensure_ascii=False))
             elif args.csv:
@@ -167,6 +195,14 @@ def main(argv=None):
                     # repr keeps control characters from being rendered in a terminal.
                     print(f"{run['pipeline']!r}/{run['run_id']!r}: {run['status']} ({run['attempts']} attempts; {run['elapsed_seconds']}s/{run['sla_seconds']}s SLA)" + (' [SLA BREACH]' if run['sla_breached'] else '')
                           + (' [STALE]' if run.get('stale') else ''))
+                for name, counts in result.get('by_pipeline', {}).items():
+                    parts = []
+                    for key, value in counts.items():
+                        if key in ('success_rate', 'failure_rate'):
+                            parts.append(f'{key}=' + (f'{value:.1%}' if value is not None else 'n/a'))
+                        else:
+                            parts.append(f'{key}={value}')
+                    print(f'Pipeline {name!r}: ' + ' | '.join(parts))
             if args.fail_on_alert and (result['totals']['failed'] or result['totals']['sla_breaches']
                                        or result['totals'].get('stale')):
                 return 2
