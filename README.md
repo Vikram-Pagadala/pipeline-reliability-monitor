@@ -60,6 +60,31 @@ Attempt details are not exported. IDs are preserved as text; when using a spread
 import the identifier columns as text rather than formulas. The filters and alert exit codes
 are the same as for the other reports.
 
+### Reliability by pipeline
+
+Add `--by-pipeline` to a terminal or JSON summary to see counts and reliability
+for each pipeline, without changing the overall totals or per-run entries:
+
+```sh
+python pipeline_monitor.py --db demo.sqlite3 summary --at 2026-12-01T00:02:00Z --by-pipeline --json
+```
+
+JSON includes a `by_pipeline` object keyed by exact pipeline name. Each group
+uses the same `runs` (total), `running`, `succeeded`, `failed`, `retries` and
+`sla_breaches` counts as the overall totals, calculated only from logical runs
+visible at the selected time. A successful retry is one succeeded run, not
+a separate failed run. `success_rate` and `failure_rate` are fractions from 0 to 1
+using only succeeded + failed runs as the denominator. Running-only groups
+have `null` rates; in the terminal report, rates are percentages or `n/a`.
+For the synthetic demo, orders has one succeeded run, one retry, one SLA
+breach, success rate 1 and failure rate 0. Combining with `--pipeline` limits
+the breakdown to the selected pipeline; an empty selection has an empty
+`by_pipeline` object. If `--stale-after` is set, each group also has a `stale` count.
+
+The existing per-run CSV schema is unchanged: use `--by-pipeline` with the
+terminal report or `--json`, not `--csv` (that combination is a parser error).
+Alert exit codes are still calculated from the same overall summary.
+
 ## Development
 
 ```sh
